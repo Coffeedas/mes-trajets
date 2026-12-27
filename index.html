@@ -72,12 +72,18 @@ async function appel(url) {
   return r.json();
 }
 
-async function trouver(adresse) {
+async function trouver(adresse, role) {
   const d = await appel('https://api.tomtom.com/search/2/search/' + encodeURIComponent(adresse) +
-    '.json?countrySet=FR&limit=1&language=fr-FR&key=' + encodeURIComponent(cle));
-  if (!d.results || !d.results.length) throw new Error('Adresse introuvable : ' + adresse);
-  const x = d.results[0];
-  return { lat: x.position.lat, lon: x.position.lon, nom: (x.poi ? x.poi.name + ', ' : '') + x.address.freeformAddress };
+    '.json?countrySet=FR&limit=8&language=fr-FR&key=' + encodeURIComponent(cle));
+  if (!d.results || !d.results.length) throw new Error('Lieu introuvable : ' + adresse);
+  const lieux = d.results.map(x => ({ lat: x.position.lat, lon: x.position.lon,
+    nom: (x.poi ? x.poi.name + ', ' : '') + x.address.freeformAddress }));
+  $('message').textContent = 'Touchez le bon lieu pour ' + role + '. S\'il manque, rechargez la page et précisez l\'adresse.';
+  return new Promise(ok => lieux.forEach(lieu => {
+    const b = ligne($('resultats'), 'button', lieu.nom);
+    b.className = 'gris';
+    b.onclick = () => { $('resultats').textContent = ''; $('message').textContent = 'Recherche en cours…'; ok(lieu); };
+  }));
 }
 
 function maPosition() {
@@ -169,8 +175,8 @@ $('chercher').onclick = async () => {
   try {
     const dep = $('depart').value.trim(), arr = $('arrivee').value.trim();
     if (!arr) throw new Error('Saisissez une arrivée.');
-    const depart = dep ? await trouver(dep) : await maPosition();
-    const arrivee = await trouver(arr);
+    const depart = dep ? await trouver(dep, 'le départ') : await maPosition();
+    const arrivee = await trouver(arr, 'l\'arrivée');
     const d = await appel('https://api.tomtom.com/routing/1/calculateRoute/' +
       depart.lat + ',' + depart.lon + ':' + arrivee.lat + ',' + arrivee.lon +
       '/json?maxAlternatives=5&alternativeType=anyRoute&traffic=true&routeType=fastest&travelMode=car&key=' +
