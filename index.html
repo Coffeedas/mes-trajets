@@ -18,6 +18,7 @@ button.gris{background:#333}
 .trajet{background:#1c1c1c;border-left:8px solid;border-radius:10px;padding:12px;margin:10px 0}
 .trajet a{display:block;text-align:center;background:#333;color:#fff;padding:12px;border-radius:8px;text-decoration:none;margin-top:8px}
 small{color:#aaa}
+.mini{height:260px;border-radius:8px;margin-top:8px}
 #message{color:#fbbf24;margin:8px 0}
 </style>
 </head>
@@ -64,8 +65,8 @@ $('changer').onclick = () => {
 };
 afficherZones();
 
-async function appel(url) {
-  const r = await fetch(url);
+async function appel(url, options) {
+  const r = await fetch(url, options);
   if (r.status === 403 || r.status === 401) throw new Error('Clé refusée. Vérifiez-la.');
   if (r.status === 429) throw new Error('Trop de demandes. Réessayez plus tard.');
   if (!r.ok) throw new Error('Erreur TomTom (' + r.status + ').');
@@ -112,21 +113,53 @@ function partNouvelle(route, choisies) {
   route.cases.forEach(c => { if (!choisies.some(r => r.cases.has(c))) nouvelles++; });
   return nouvelles / route.cases.size;
 }
-function choisir(routes) {
-  routes.forEach(r => {
-    r.points = r.legs.flatMap(l => l.points);
-    r.cases = cases(r.points);
-  });
-  const reste = routes.slice(1).sort((a, b) => a.summary.travelTimeInSeconds - b.summary.travelTimeInSeconds);
-  const choisies = [routes[0]];
-  // Rapide bis : le plus rapide des autres, s'il est vraiment différent
-  let i = reste.findIndex(r => partNouvelle(r, choisies) > 0.05);
-  if (i >= 0) choisies.push(reste.splice(i, 1)[0]);
-  // Repli et secours : les plus différents de ceux déjà choisis
-  while (choisies.length < 4 && reste.length) {
-    reste.sort((a, b) => partNouvelle(b, choisies) - partNouvelle(a, choisies));
-    if (partNouvelle(reste[0], choisies) <= 0.05) break;
-    choisies.push(reste.shift());
+function preparer(r) {
+  r.points = r.legs.flatMap(l => l.points);
+  r.cases = cases(r.points);
+  return r;
+}
+// Zones à éviter (environ 300 m de côté) placées le long des trajets donnés
+function zones(routes, fractions, depart, arrivee) {
+  const rectangles = [];
+  routes.forEach(r => fractions.forEach(f => {
+    const p = r.points[Math.floor(r.points.length * f)];
+    const proche = q => Math.abs(q.lat - p.latitude) < 0.005 && Math.abs(q.lon - p.longitude) < 0.007;
+    if (!proche(depart) && !proche(arrivee)) rectangles.push({
+      southWestCorner: { latitude: p.latitude - 0.0015, longitude: p.longitude - 0.002 },
+      northEastCorner: { latitude: p.latitude + 0.0015, longitude: p.longitude + 0.002 } });
+  }));
+  return rectangles.slice(0, 10);
+}
+async function detours(url, rectangles) {
+  if (!rectangles.length) return [];
+  try {
+    const d = await appel(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ avoidAreas: { rectangles } }) });
+    return d.routes.map(preparer);
+  } catch (e) { return []; }
+}
+async function choisir(url, depart, arrivee) {
+  const base = (await appel(url + '&maxAlternatives=5&alternativeType=anyRoute')).routes.map(preparer);
+  const temps = r => r.summary.travelTimeInSeconds;
+  const principal = base[0];
+  const choisies = [principal];
+  const bis = base.slice(1).sort((a, b) => temps(a) - temps(b)).find(r => partNouvelle(r, choisies) > 0.05);
+  if (bis) choisies.push(bis);
+  let candidates = base.slice(1);
+  const autre = url + '&maxAlternatives=2&alternativeType=anyRoute';
+  candidates = candidates.concat(
+    await detours(autre, zones([principal], [0.3, 0.5, 0.7], depart, arrivee)),
+    await detours(autre, zones([principal], [0.6, 0.75, 0.88, 0.95], depart, arrivee)));
+  // Repli et secours : le plus rapide parmi les trajets vraiment différents
+  while (choisies.length < 4) {
+    const possibles = candidates.filter(r => temps(r) <= 2 * temps(principal) && partNouvelle(r, choisies) > 0.05);
+    if (!possibles.length) break;
+    const nets = possibles.filter(r => partNouvelle(r, choisies) >= 0.5);
+    const choix = nets.length ? nets.sort((a, b) => temps(a) - temps(b))[0]
+      : possibles.sort((a, b) => partNouvelle(b, choisies) - partNouvelle(a, choisies))[0];
+    choisies.push(choix);
+    if (choisies.length === 3)
+      candidates = candidates.concat(await detours(autre, zones([principal, choix], [0.4, 0.65, 0.85], depart, arrivee)));
   }
   return choisies;
 }
@@ -160,6 +193,24 @@ function dessiner(routes) {
   carte.fitBounds(L.featureGroup(couches).getBounds(), { padding: [20, 20] });
 }
 
+let petites = [];
+function miniCartes(routes, depart, arrivee) {
+  if (!window.L) return;
+  document.querySelectorAll('.mini').forEach((zone, i) => {
+    const m = L.map(zone, { zoomControl: false, dragging: false, touchZoom: false,
+      doubleClickZoom: false, scrollWheelZoom: false, tap: false, zoomSnap: 0.25 });
+    L.tileLayer('https://api.tomtom.com/map/1/tile/basic/main/{z}/{x}/{y}.png?key=' + encodeURIComponent(cle),
+      { attribution: '© TomTom' }).addTo(m);
+    const trace = L.polyline(routes[i].points.map(p => [p.latitude, p.longitude]),
+      { color: COULEURS[i], weight: 6 }).addTo(m);
+    [[depart, 'D'], [arrivee, 'A']].forEach(([lieu, lettre]) =>
+      L.circleMarker([lieu.lat, lieu.lon], { radius: 7, color: '#000', fillColor: '#fff', fillOpacity: 1 })
+        .bindTooltip(lettre, { permanent: true, direction: 'top' }).addTo(m));
+    m.fitBounds(trace.getBounds(), { padding: [25, 25] });
+    petites.push(m);
+  });
+}
+
 function ligne(parent, balise, texte) {
   const e = document.createElement(balise);
   e.textContent = texte;
@@ -168,6 +219,8 @@ function ligne(parent, balise, texte) {
 }
 
 $('chercher').onclick = async () => {
+  petites.forEach(m => m.remove());
+  petites = [];
   $('resultats').textContent = '';
   $('carte').style.display = 'none';
   $('message').textContent = 'Recherche en cours…';
@@ -177,11 +230,9 @@ $('chercher').onclick = async () => {
     if (!arr) throw new Error('Saisissez une arrivée.');
     const depart = dep ? await trouver(dep, 'le départ') : await maPosition();
     const arrivee = await trouver(arr, 'l\'arrivée');
-    const d = await appel('https://api.tomtom.com/routing/1/calculateRoute/' +
+    const routes = await choisir('https://api.tomtom.com/routing/1/calculateRoute/' +
       depart.lat + ',' + depart.lon + ':' + arrivee.lat + ',' + arrivee.lon +
-      '/json?maxAlternatives=5&alternativeType=anyRoute&traffic=true&routeType=fastest&travelMode=car&key=' +
-      encodeURIComponent(cle));
-    const routes = choisir(d.routes);
+      '/json?traffic=true&routeType=fastest&travelMode=car&key=' + encodeURIComponent(cle), depart, arrivee);
     $('message').textContent = routes.length < 4 ? 'Seulement ' + routes.length + ' trajet(s) distinct(s) trouvé(s).' : '';
     ligne($('resultats'), 'small', 'De : ' + depart.nom + ' — À : ' + arrivee.nom);
     routes.forEach((r, i) => {
@@ -191,13 +242,16 @@ $('chercher').onclick = async () => {
       ligne(bloc, 'b', NOMS[i]);
       ligne(bloc, 'div', Math.round(r.summary.travelTimeInSeconds / 60) + ' min · ' +
         (r.summary.lengthInMeters / 1000).toFixed(1) + ' km');
-      if (i) ligne(bloc, 'small', Math.round(partNouvelle(r, routes.slice(0, i)) * 100) + ' % différent des précédents');
+      if (i) ligne(bloc, 'small', Math.round((1 - partNouvelle(r, [routes[0]])) * 100) + ' % de route commune avec le principal');
+      const mini = ligne(bloc, 'div', '');
+      mini.className = 'mini';
       const a = ligne(bloc, 'a', 'Ouvrir dans Google Maps (approché)');
       a.href = lienGoogle(r, routes, depart, arrivee);
       a.target = '_blank';
       a.rel = 'noopener noreferrer';
     });
     dessiner(routes);
+    miniCartes(routes, depart, arrivee);
   } catch (e) {
     $('message').textContent = e.message === 'Load failed' ? 'Pas de connexion au service.' : e.message;
   }
