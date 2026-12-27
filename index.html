@@ -19,6 +19,7 @@ button.gris{background:#333}
 .trajet>a{display:block;text-align:center;background:#333;color:#fff;padding:12px;border-radius:8px;text-decoration:none;margin-top:8px}
 small{color:#aaa}
 .mini{height:260px;border-radius:8px;margin-top:8px}
+.num{background:#fff;color:#000;border:2px solid #000;border-radius:50%;text-align:center;font:bold 13px/20px sans-serif}
 #message{color:#fbbf24;margin:8px 0}
 </style>
 </head>
@@ -33,6 +34,7 @@ small{color:#aaa}
 <div id="zoneRecherche">
   <input id="depart" placeholder="Départ (vide = ma position)">
   <input id="arrivee" placeholder="Arrivée">
+  <label>Heure de départ (vide = maintenant)<input id="heure" type="time"></label>
   <button id="chercher">Trouver les trajets</button>
   <button id="changer" class="gris">Changer la clé</button>
 </div>
@@ -206,9 +208,84 @@ function miniCartes(routes, depart, arrivee) {
     [[depart, 'D'], [arrivee, 'A']].forEach(([lieu, lettre]) =>
       L.circleMarker([lieu.lat, lieu.lon], { radius: 7, color: '#000', fillColor: '#fff', fillOpacity: 1 })
         .bindTooltip(lettre, { permanent: true, direction: 'top' }).addTo(m));
+    (routes[i].jonctions || []).forEach((g, n) =>
+      L.marker([g.p.latitude, g.p.longitude], { icon: L.divIcon({ className: 'num', html: String(n + 1), iconSize: [20, 20] }) }).addTo(m));
     m.fitBounds(trace.getBounds(), { padding: [25, 25] });
     petites.push(m);
   });
+}
+
+// Heure de départ : aujourd'hui, ou demain si l'heure est déjà passée
+function heureDepart(saisie) {
+  const d = new Date();
+  if (!saisie) return d;
+  const [h, m] = saisie.split(':').map(Number);
+  d.setHours(h, m, 0, 0);
+  if (d < new Date()) d.setDate(d.getDate() + 1);
+  return d;
+}
+const format = d => d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+const formatLocal = d => new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+const metres = (a, b) => Math.hypot((b.latitude - a.latitude) * 111000, (b.longitude - a.longitude) * 73000);
+
+function proche(route, p) {
+  const x = Math.round(p.latitude * 1000), y = Math.round(p.longitude * 700);
+  for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++)
+    if (route.cases.has((x + i) + ',' + (y + j))) return true;
+  return false;
+}
+// Points où un trajet quitte ou rejoint les autres
+function embranchements(routes, i, debut) {
+  const r = routes[i], pas = [];
+  let distance = 0;
+  r.points.forEach((p, k) => {
+    const q = r.points[k + 1] || p, long = metres(p, q), n = Math.max(1, Math.ceil(long / 50));
+    for (let j = 0; j < n; j++) pas.push({
+      latitude: p.latitude + (q.latitude - p.latitude) * j / n,
+      longitude: p.longitude + (q.longitude - p.longitude) * j / n,
+      d: distance + long * j / n });
+    distance += long;
+  });
+  const consignes = (r.guidance && r.guidance.instructions) || [];
+  const reperes = [{ d: 0, t: 0 }]
+    .concat(consignes.map(c => ({ d: c.routeOffsetInMeters, t: c.travelTimeInSeconds })))
+    .concat([{ d: r.summary.lengthInMeters, t: r.summary.travelTimeInSeconds }])
+    .sort((a, b) => a.d - b.d);
+  const temps = d => {
+    const k = reperes.findIndex(x => x.d >= d);
+    if (k <= 0) return k === 0 ? 0 : r.summary.travelTimeInSeconds;
+    const a = reperes[k - 1], b = reperes[k];
+    return a.t + (b.t - a.t) * (d - a.d) / ((b.d - a.d) || 1);
+  };
+  const liste = [];
+  routes.forEach((autre, j) => {
+    if (j === i) return;
+    let etat = proche(autre, pas[0]), change = null;
+    pas.forEach(p => {
+      if (proche(autre, p) === etat) { change = null; return; }
+      if (!change) change = p;
+      // on ignore les écarts de moins de 300 m
+      if (p.d - change.d >= 300) {
+        etat = !etat;
+        liste.push({ p: change, autre: j, rejoint: etat });
+        change = null;
+      }
+    });
+  });
+  liste.sort((a, b) => a.p.d - b.p.d);
+  const groupes = [];
+  liste.forEach(e => {
+    let g = groupes[groupes.length - 1];
+    if (!g || e.p.d - g.p.d > 250) {
+      const avant = consignes.filter(c => c.routeOffsetInMeters <= e.p.d + 100 && (c.street || c.roadNumbers)).pop();
+      g = { p: e.p, quitte: [], rejoint: [], km: e.p.d / 1000,
+        heure: format(new Date(debut.getTime() + temps(e.p.d) * 1000)),
+        voie: avant ? (avant.street || avant.roadNumbers.join(', ')) : '' };
+      groupes.push(g);
+    }
+    (e.rejoint ? g.rejoint : g.quitte).push(e.autre + 1);
+  });
+  return groupes;
 }
 
 function ligne(parent, balise, texte) {
@@ -230,9 +307,12 @@ $('chercher').onclick = async () => {
     if (!arr) throw new Error('Saisissez une arrivée.');
     const depart = dep ? await trouver(dep, 'le départ') : await maPosition();
     const arrivee = await trouver(arr, 'l\'arrivée');
+    const debut = heureDepart($('heure').value);
+    const quand = $('heure').value ? '&departAt=' + formatLocal(debut) : '';
     const routes = await choisir('https://api.tomtom.com/routing/1/calculateRoute/' +
       depart.lat + ',' + depart.lon + ':' + arrivee.lat + ',' + arrivee.lon +
-      '/json?traffic=true&routeType=fastest&travelMode=car&key=' + encodeURIComponent(cle), depart, arrivee);
+      '/json?traffic=true&routeType=fastest&travelMode=car&instructionsType=text&language=fr-FR' + quand +
+      '&key=' + encodeURIComponent(cle), depart, arrivee);
     $('message').textContent = routes.length < 4 ? 'Seulement ' + routes.length + ' trajet(s) distinct(s) trouvé(s).' : '';
     ligne($('resultats'), 'small', 'De : ' + depart.nom + ' — À : ' + arrivee.nom);
     routes.forEach((r, i) => {
@@ -245,6 +325,14 @@ $('chercher').onclick = async () => {
       if (i) ligne(bloc, 'small', Math.round((1 - partNouvelle(r, [routes[0]])) * 100) + ' % de route commune avec le principal');
       const mini = ligne(bloc, 'div', '');
       mini.className = 'mini';
+      ligne(bloc, 'div', 'Départ ' + format(debut) + ' · arrivée ' +
+        format(new Date(debut.getTime() + r.summary.travelTimeInSeconds * 1000)));
+      r.jonctions = embranchements(routes, i, debut);
+      if (r.jonctions.length) ligne(bloc, 'b', 'Embranchements');
+      r.jonctions.forEach((g, n) => ligne(bloc, 'div', (n + 1) + ') ' + g.heure + ' · km ' + g.km.toFixed(1) +
+        (g.voie ? ' · ' + g.voie : '') +
+        (g.quitte.length ? ' · se sépare du ' + g.quitte.join(', ') : '') +
+        (g.rejoint.length ? ' · rejoint le ' + g.rejoint.join(', ') : '')));
       const a = ligne(bloc, 'a', 'Ouvrir dans Google Maps (approché)');
       a.href = lienGoogle(r, routes, depart, arrivee);
       a.target = '_blank';
