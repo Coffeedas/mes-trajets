@@ -73,11 +73,11 @@ async function appel(url) {
 }
 
 async function trouver(adresse) {
-  const d = await appel('https://api.tomtom.com/search/2/geocode/' + encodeURIComponent(adresse) +
+  const d = await appel('https://api.tomtom.com/search/2/search/' + encodeURIComponent(adresse) +
     '.json?countrySet=FR&limit=1&language=fr-FR&key=' + encodeURIComponent(cle));
   if (!d.results || !d.results.length) throw new Error('Adresse introuvable : ' + adresse);
   const x = d.results[0];
-  return { lat: x.position.lat, lon: x.position.lon, nom: x.address.freeformAddress };
+  return { lat: x.position.lat, lon: x.position.lon, nom: (x.poi ? x.poi.name + ', ' : '') + x.address.freeformAddress };
 }
 
 function maPosition() {
