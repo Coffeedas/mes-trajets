@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>Mes 4 trajets</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+body{margin:0;padding:16px;font:16px -apple-system,sans-serif;background:#111;color:#eee}
+h1{font-size:22px;margin:0 0 12px}
+input,button{box-sizing:border-box;width:100%;font-size:16px;padding:13px;margin:5px 0;border-radius:10px;border:1px solid #444}
+input{background:#222;color:#fff}
+button{background:#2563eb;color:#fff;border:0;font-weight:600}
+button.gris{background:#333}
+#carte{height:300px;border-radius:10px;margin:10px 0;display:none}
+.trajet{background:#1c1c1c;border-left:8px solid;border-radius:10px;padding:12px;margin:10px 0}
+.trajet a{display:block;text-align:center;background:#333;color:#fff;padding:12px;border-radius:8px;text-decoration:none;margin-top:8px}
+small{color:#aaa}
+#message{color:#fbbf24;margin:8px 0}
+</style>
+</head>
+<body>
+<h1>Mes 4 trajets</h1>
+
+<div id="zoneCle">
+  <input id="cle" type="password" placeholder="Collez votre clé TomTom" autocomplete="off">
+  <button id="garder">Enregistrer la clé</button>
+</div>
+
+<div id="zoneRecherche">
+  <input id="depart" placeholder="Départ (vide = ma position)">
+  <input id="arrivee" placeholder="Arrivée">
+  <button id="chercher">Trouver les trajets</button>
+  <button id="changer" class="gris">Changer la clé</button>
+</div>
+
+<div id="message"></div>
+<div id="carte"></div>
+<div id="resultats"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const NOMS = ['1. Principal', '2. Rapide bis', '3. Repli', '4. Secours'];
+const COULEURS = ['#3b82f6', '#22c55e', '#f59e0b', '#ef4444'];
+let cle = '', carte = null, couches = [];
+
+try { cle = localStorage.getItem('cleTomTom') || ''; } catch (e) {}
+function afficherZones() {
+  $('zoneCle').style.display = cle ? 'none' : 'block';
+  $('zoneRecherche').style.display = cle ? 'block' : 'none';
+}
+$('garder').onclick = () => {
+  cle = $('cle').value.trim();
+  try { localStorage.setItem('cleTomTom', cle); } catch (e) {}
+  afficherZones();
+};
+$('changer').onclick = () => {
+  cle = '';
+  try { localStorage.removeItem('cleTomTom'); } catch (e) {}
+  afficherZones();
+};
+afficherZones();
+
+async function appel(url) {
+  const r = await fetch(url);
+  if (r.status === 403 || r.status === 401) throw new Error('Clé refusée. Vérifiez-la.');
+  if (r.status === 429) throw new Error('Trop de demandes. Réessayez plus tard.');
+  if (!r.ok) throw new Error('Erreur TomTom (' + r.status + ').');
+  return r.json();
+}
+
+async function trouver(adresse) {
+  const d = await appel('https://api.tomtom.com/search/2/geocode/' + encodeURIComponent(adresse) +
+    '.json?countrySet=FR&limit=1&language=fr-FR&key=' + encodeURIComponent(cle));
+  if (!d.results || !d.results.length) throw new Error('Adresse introuvable : ' + adresse);
+  const x = d.results[0];
+  return { lat: x.position.lat, lon: x.position.lon, nom: x.address.freeformAddress };
+}
+
+function maPosition() {
+  return new Promise((ok, non) => navigator.geolocation.getCurrentPosition(
+    p => ok({ lat: p.coords.latitude, lon: p.coords.longitude, nom: 'Ma position' }),
+    () => non(new Error('Position refusée. Saisissez une adresse de départ.')),
+    { enableHighAccuracy: true, timeout: 15000 }));
+}
+
+// Découpe la route en petites cases d'environ 100 m pour comparer les trajets
+function cases(points) {
+  const s = new Set();
+  const ajouter = (a, b) => s.add(Math.round(a * 1000) + ',' + Math.round(b * 700));
+  points.forEach((p, i) => {
+    ajouter(p.latitude, p.longitude);
+    const q = points[i + 1];
+    if (!q) return;
+    const n = Math.ceil(Math.max(Math.abs(q.latitude - p.latitude), Math.abs(q.longitude - p.longitude)) / 0.0007);
+    for (let k = 1; k < n; k++)
+      ajouter(p.latitude + (q.latitude - p.latitude) * k / n, p.longitude + (q.longitude - p.longitude) * k / n);
+  });
+  return s;
+}
+function partNouvelle(route, choisies) {
+  let nouvelles = 0;
+  route.cases.forEach(c => { if (!choisies.some(r => r.cases.has(c))) nouvelles++; });
+  return nouvelles / route.cases.size;
+}
+function choisir(routes) {
+  routes.forEach(r => {
+    r.points = r.legs.flatMap(l => l.points);
+    r.cases = cases(r.points);
+  });
+  const reste = routes.slice(1).sort((a, b) => a.summary.travelTimeInSeconds - b.summary.travelTimeInSeconds);
+  const choisies = [routes[0]];
+  // Rapide bis : le plus rapide des autres, s'il est vraiment différent
+  let i = reste.findIndex(r => partNouvelle(r, choisies) > 0.05);
+  if (i >= 0) choisies.push(reste.splice(i, 1)[0]);
+  // Repli et secours : les plus différents de ceux déjà choisis
+  while (choisies.length < 4 && reste.length) {
+    reste.sort((a, b) => partNouvelle(b, choisies) - partNouvelle(a, choisies));
+    if (partNouvelle(reste[0], choisies) <= 0.05) break;
+    choisies.push(reste.shift());
+  }
+  return choisies;
+}
+
+// Google Maps accepte 3 étapes sur mobile : on les prend sur les portions propres au trajet
+function lienGoogle(route, toutes, depart, arrivee) {
+  const autres = toutes.filter(r => r !== route);
+  let pts = route.points.filter(p => {
+    const c = Math.round(p.latitude * 1000) + ',' + Math.round(p.longitude * 700);
+    return !autres.some(r => r.cases.has(c));
+  });
+  if (pts.length < 3) pts = route.points;
+  const etapes = [0.2, 0.5, 0.8].map(f => pts[Math.floor(pts.length * f)])
+    .map(p => p.latitude + ',' + p.longitude).join('|');
+  return 'https://www.google.com/maps/dir/?api=1&travelmode=driving&origin=' + depart.lat + ',' + depart.lon +
+    '&destination=' + arrivee.lat + ',' + arrivee.lon + '&waypoints=' + encodeURIComponent(etapes);
+}
+
+function dessiner(routes) {
+  if (!window.L) return;
+  $('carte').style.display = 'block';
+  if (!carte) {
+    carte = L.map('carte');
+    L.tileLayer('https://api.tomtom.com/map/1/tile/basic/main/{z}/{x}/{y}.png?key=' + encodeURIComponent(cle),
+      { attribution: '© TomTom' }).addTo(carte);
+  }
+  couches.forEach(c => c.remove());
+  couches = routes.map((r, i) => L.polyline(r.points.map(p => [p.latitude, p.longitude]),
+    { color: COULEURS[i], weight: 9 - i * 2 }).addTo(carte));
+  carte.invalidateSize();
+  carte.fitBounds(L.featureGroup(couches).getBounds(), { padding: [20, 20] });
+}
+
+function ligne(parent, balise, texte) {
+  const e = document.createElement(balise);
+  e.textContent = texte;
+  parent.appendChild(e);
+  return e;
+}
+
+$('chercher').onclick = async () => {
+  $('resultats').textContent = '';
+  $('carte').style.display = 'none';
+  $('message').textContent = 'Recherche en cours…';
+  $('chercher').disabled = true;
+  try {
+    const dep = $('depart').value.trim(), arr = $('arrivee').value.trim();
+    if (!arr) throw new Error('Saisissez une arrivée.');
+    const depart = dep ? await trouver(dep) : await maPosition();
+    const arrivee = await trouver(arr);
+    const d = await appel('https://api.tomtom.com/routing/1/calculateRoute/' +
+      depart.lat + ',' + depart.lon + ':' + arrivee.lat + ',' + arrivee.lon +
+      '/json?maxAlternatives=5&alternativeType=anyRoute&traffic=true&routeType=fastest&travelMode=car&key=' +
+      encodeURIComponent(cle));
+    const routes = choisir(d.routes);
+    $('message').textContent = routes.length < 4 ? 'Seulement ' + routes.length + ' trajet(s) distinct(s) trouvé(s).' : '';
+    ligne($('resultats'), 'small', 'De : ' + depart.nom + ' — À : ' + arrivee.nom);
+    routes.forEach((r, i) => {
+      const bloc = ligne($('resultats'), 'div', '');
+      bloc.className = 'trajet';
+      bloc.style.borderColor = COULEURS[i];
+      ligne(bloc, 'b', NOMS[i]);
+      ligne(bloc, 'div', Math.round(r.summary.travelTimeInSeconds / 60) + ' min · ' +
+        (r.summary.lengthInMeters / 1000).toFixed(1) + ' km');
+      if (i) ligne(bloc, 'small', Math.round(partNouvelle(r, routes.slice(0, i)) * 100) + ' % différent des précédents');
+      const a = ligne(bloc, 'a', 'Ouvrir dans Google Maps (approché)');
+      a.href = lienGoogle(r, routes, depart, arrivee);
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+    });
+    dessiner(routes);
+  } catch (e) {
+    $('message').textContent = e.message === 'Load failed' ? 'Pas de connexion au service.' : e.message;
+  }
+  $('chercher').disabled = false;
+};
+</script>
+</body>
+</html>
