@@ -10,16 +10,27 @@
 <style>
 body{margin:0;padding:16px;font:16px -apple-system,sans-serif;background:#111;color:#eee}
 h1{font-size:22px;margin:0 0 12px}
-input,button{box-sizing:border-box;width:100%;font-size:16px;padding:13px;margin:5px 0;border-radius:10px;border:1px solid #444}
-input{background:#222;color:#fff}
+input,button,select{box-sizing:border-box;width:100%;font-size:16px;padding:13px;margin:5px 0;border-radius:10px;border:1px solid #444}
+input,select{background:#222;color:#fff}
+[hidden]{display:none!important}
 button{background:#2563eb;color:#fff;border:0;font-weight:600}
 button.gris{background:#333}
 #carte{height:300px;border-radius:10px;margin:10px 0;display:none}
 .trajet{background:#1c1c1c;border-left:8px solid;border-radius:10px;padding:12px;margin:10px 0}
 .trajet>a{display:block;text-align:center;background:#333;color:#fff;padding:12px;border-radius:8px;text-decoration:none;margin-top:8px}
 small{color:#aaa}
-.mini{height:260px;border-radius:8px;margin-top:8px}
+.mini{max-width:340px;height:260px;border-radius:8px;margin-top:8px}
 .num{background:#fff;color:#000;border:2px solid #000;border-radius:50%;text-align:center;font:bold 13px/20px sans-serif}
+#entete{display:none}
+.lieu{margin:6px 0}.lieu a{color:#60a5fa}
+@media print{
+  *{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  body{background:#fff;color:#000}
+  #zoneCle,#zoneRecherche,#message,#carte,#pdf,button,.trajet>a,.leaflet-control-attribution a{display:none!important}
+  #entete{display:block}
+  .trajet{background:#fff;break-before:page}
+  small,.lieu a{color:#333}
+}
 #message{color:#fbbf24;margin:8px 0}
 </style>
 </head>
@@ -33,15 +44,24 @@ small{color:#aaa}
 
 <div id="zoneRecherche">
   <input id="depart" placeholder="Départ (vide = ma position)">
+  <input id="etape1" class="etape" placeholder="Étape 1" hidden>
+  <input id="etape2" class="etape" placeholder="Étape 2" hidden>
+  <input id="etape3" class="etape" placeholder="Étape 3" hidden>
+  <button id="plus" class="gris">+ Ajouter une étape</button>
   <input id="arrivee" placeholder="Arrivée">
-  <label>Heure de départ (vide = maintenant)<input id="heure" type="time"></label>
+  <input id="mission" placeholder="Nom de code de la mission (facultatif)">
+  <select id="mode"><option value="departAt">Partir à</option><option value="arriveAt">Être sur place à</option></select>
+  <label>Date (vide = aujourd'hui)<input id="jour" type="date"></label>
+  <label>Heure (vide = maintenant)<input id="heure" type="time"></label>
   <button id="chercher">Trouver les trajets</button>
   <button id="changer" class="gris">Changer la clé</button>
 </div>
 
 <div id="message"></div>
+<div id="entete"></div>
 <div id="carte"></div>
 <div id="resultats"></div>
+<button id="pdf" hidden>Créer la fiche de mission (PDF)</button>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
 <script>
@@ -121,12 +141,12 @@ function preparer(r) {
   return r;
 }
 // Zones à éviter (environ 300 m de côté) placées le long des trajets donnés
-function zones(routes, fractions, depart, arrivee) {
+function zones(routes, fractions, arrets) {
   const rectangles = [];
   routes.forEach(r => fractions.forEach(f => {
     const p = r.points[Math.floor(r.points.length * f)];
     const proche = q => Math.abs(q.lat - p.latitude) < 0.005 && Math.abs(q.lon - p.longitude) < 0.007;
-    if (!proche(depart) && !proche(arrivee)) rectangles.push({
+    if (!arrets.some(proche)) rectangles.push({
       southWestCorner: { latitude: p.latitude - 0.0015, longitude: p.longitude - 0.002 },
       northEastCorner: { latitude: p.latitude + 0.0015, longitude: p.longitude + 0.002 } });
   }));
@@ -140,7 +160,7 @@ async function detours(url, rectangles) {
     return d.routes.map(preparer);
   } catch (e) { return []; }
 }
-async function choisir(url, depart, arrivee) {
+async function choisir(url, arrets) {
   const base = (await appel(url + '&maxAlternatives=5&alternativeType=anyRoute')).routes.map(preparer);
   const temps = r => r.summary.travelTimeInSeconds;
   const principal = base[0];
@@ -150,8 +170,8 @@ async function choisir(url, depart, arrivee) {
   let candidates = base.slice(1);
   const autre = url + '&maxAlternatives=2&alternativeType=anyRoute';
   candidates = candidates.concat(
-    await detours(autre, zones([principal], [0.3, 0.5, 0.7], depart, arrivee)),
-    await detours(autre, zones([principal], [0.6, 0.75, 0.88, 0.95], depart, arrivee)));
+    await detours(autre, zones([principal], [0.3, 0.5, 0.7], arrets)),
+    await detours(autre, zones([principal], [0.6, 0.75, 0.88, 0.95], arrets)));
   // Repli et secours : le plus rapide parmi les trajets vraiment différents
   while (choisies.length < 4) {
     const possibles = candidates.filter(r => temps(r) <= 2 * temps(principal) && partNouvelle(r, choisies) > 0.05);
@@ -161,7 +181,7 @@ async function choisir(url, depart, arrivee) {
       : possibles.sort((a, b) => partNouvelle(b, choisies) - partNouvelle(a, choisies))[0];
     choisies.push(choix);
     if (choisies.length === 3)
-      candidates = candidates.concat(await detours(autre, zones([principal, choix], [0.4, 0.65, 0.85], depart, arrivee)));
+      candidates = candidates.concat(await detours(autre, zones([principal, choix], [0.4, 0.65, 0.85], arrets)));
   }
   return choisies;
 }
@@ -174,7 +194,11 @@ function lienGoogle(route, toutes, depart, arrivee) {
     return !autres.some(r => r.cases.has(c));
   });
   if (pts.length < 3) pts = route.points;
-  const etapes = [0.2, 0.5, 0.8].map(f => pts[Math.floor(pts.length * f)])
+  const rang = p => route.points.reduce((best, q, k) => metres(q, p) < metres(route.points[best], p) ? k : best, 0);
+  const arrets = (route.arrets || []).map(e => ({ latitude: e.lat, longitude: e.lon }));
+  const libres = 3 - arrets.length;
+  const extra = Array.from({ length: libres }, (_, k) => pts[Math.floor(pts.length * (k + 1) / (libres + 1))]);
+  const etapes = arrets.concat(extra).sort((a, b) => rang(a) - rang(b))
     .map(p => p.latitude + ',' + p.longitude).join('|');
   return 'https://www.google.com/maps/dir/?api=1&travelmode=driving&origin=' + depart.lat + ',' + depart.lon +
     '&destination=' + arrivee.lat + ',' + arrivee.lon + '&waypoints=' + encodeURIComponent(etapes);
@@ -205,7 +229,7 @@ function miniCartes(routes, depart, arrivee) {
       { attribution: '© TomTom' }).addTo(m);
     const trace = L.polyline(routes[i].points.map(p => [p.latitude, p.longitude]),
       { color: COULEURS[i], weight: 6 }).addTo(m);
-    [[depart, 'D'], [arrivee, 'A']].forEach(([lieu, lettre]) =>
+    [[depart, 'D'], [arrivee, 'A']].concat((routes[i].arrets || []).map((e, k) => [e, 'E' + (k + 1)])).forEach(([lieu, lettre]) =>
       L.circleMarker([lieu.lat, lieu.lon], { radius: 7, color: '#000', fillColor: '#fff', fillOpacity: 1 })
         .bindTooltip(lettre, { permanent: true, direction: 'top' }).addTo(m));
     (routes[i].jonctions || []).forEach((g, n) =>
@@ -215,15 +239,15 @@ function miniCartes(routes, depart, arrivee) {
   });
 }
 
-// Heure de départ : aujourd'hui, ou demain si l'heure est déjà passée
-function heureDepart(saisie) {
+// Date et heure demandées ; sans date, une heure déjà passée désigne demain
+function moment(jour, saisie) {
   const d = new Date();
-  if (!saisie) return d;
-  const [h, m] = saisie.split(':').map(Number);
-  d.setHours(h, m, 0, 0);
-  if (d < new Date()) d.setDate(d.getDate() + 1);
+  if (jour) { const [a, mo, j] = jour.split('-').map(Number); d.setFullYear(a, mo - 1, j); }
+  if (saisie) { const [h, m] = saisie.split(':').map(Number); d.setHours(h, m, 0, 0); }
+  if (!jour && saisie && d < new Date()) d.setDate(d.getDate() + 1);
   return d;
 }
+const jourLong = d => d.toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' });
 const format = d => d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
 const formatLocal = d => new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
 const metres = (a, b) => Math.hypot((b.latitude - a.latitude) * 111000, (b.longitude - a.longitude) * 73000);
@@ -288,6 +312,48 @@ function embranchements(routes, i, debut) {
   return groupes;
 }
 
+// Hôpitaux (7321) et commissariats ou gendarmeries (7322) près du début, du milieu et de la fin
+async function lieuxDeRepli(route, zone, bouton) {
+  bouton.disabled = true;
+  bouton.textContent = 'Recherche…';
+  zone.textContent = '';
+  try {
+    for (const [code, titre] of [['7321', 'Hôpitaux et cliniques'], ['7322', 'Police et gendarmerie']]) {
+      const vus = new Map();
+      for (const f of [0, 0.5, 1]) {
+        const p = route.points[Math.floor((route.points.length - 1) * f)];
+        const d = await appel('https://api.tomtom.com/search/2/nearbySearch/.json?lat=' + p.latitude + '&lon=' + p.longitude +
+          '&radius=5000&limit=2&categorySet=' + code + '&language=fr-FR&key=' + encodeURIComponent(cle));
+        d.results.forEach(x => vus.set(x.id, x));
+        await new Promise(ok => setTimeout(ok, 250));
+      }
+      ligne(zone, 'b', titre);
+      if (!vus.size) ligne(zone, 'div', 'Aucun trouvé à moins de 5 km.');
+      vus.forEach(x => {
+        const bloc = ligne(zone, 'div', '');
+        bloc.className = 'lieu';
+        ligne(bloc, 'div', x.poi.name + ' — ' + x.address.freeformAddress + (x.poi.phone ? ' — ' + x.poi.phone : ''));
+        const a = ligne(bloc, 'a', 'Ouvrir dans Plans');
+        a.href = 'https://maps.apple.com/?daddr=' + x.position.lat + ',' + x.position.lon;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+      });
+    }
+    ligne(zone, 'small', 'Urgence : 112. Vérifiez que l\'établissement a un service d\'urgences ouvert.');
+    bouton.textContent = 'Actualiser les lieux de repli';
+  } catch (e) {
+    zone.textContent = e.message;
+    bouton.textContent = 'Réessayer';
+  }
+  bouton.disabled = false;
+}
+$('plus').onclick = () => {
+  const libre = [1, 2, 3].map(n => $('etape' + n)).find(e => e.hidden);
+  if (libre) libre.hidden = false;
+  if (![1, 2, 3].some(n => $('etape' + n).hidden)) $('plus').hidden = true;
+};
+$('pdf').onclick = () => window.print();
+
 function ligne(parent, balise, texte) {
   const e = document.createElement(balise);
   e.textContent = texte;
@@ -299,6 +365,8 @@ $('chercher').onclick = async () => {
   petites.forEach(m => m.remove());
   petites = [];
   $('resultats').textContent = '';
+  $('entete').textContent = '';
+  $('pdf').hidden = true;
   $('carte').style.display = 'none';
   $('message').textContent = 'Recherche en cours…';
   $('chercher').disabled = true;
@@ -306,15 +374,33 @@ $('chercher').onclick = async () => {
     const dep = $('depart').value.trim(), arr = $('arrivee').value.trim();
     if (!arr) throw new Error('Saisissez une arrivée.');
     const depart = dep ? await trouver(dep, 'le départ') : await maPosition();
+    const arrets = [];
+    for (const n of [1, 2, 3]) {
+      const texte = ($('etape' + n).value || '').trim();
+      if (texte) arrets.push(await trouver(texte, 'l\'étape ' + n));
+    }
     const arrivee = await trouver(arr, 'l\'arrivée');
-    const debut = heureDepart($('heure').value);
-    const quand = $('heure').value ? '&departAt=' + formatLocal(debut) : '';
+    const mode = $('mode').value === 'arriveAt' ? 'arriveAt' : 'departAt';
+    const jour = $('jour').value, heure = $('heure').value;
+    if (mode === 'arriveAt' && !heure) throw new Error('Saisissez l\'heure à laquelle vous devez être sur place.');
+    const voulu = moment(jour, heure);
+    if ((jour || heure) && voulu < new Date()) throw new Error('Cette date ou cette heure est déjà passée.');
+    const quand = jour || heure ? '&' + mode + '=' + formatLocal(voulu) : '';
+    const points = [depart, ...arrets, arrivee];
     const routes = await choisir('https://api.tomtom.com/routing/1/calculateRoute/' +
-      depart.lat + ',' + depart.lon + ':' + arrivee.lat + ',' + arrivee.lon +
+      points.map(p => p.lat + ',' + p.lon).join(':') +
       '/json?traffic=true&routeType=fastest&travelMode=car&instructionsType=text&language=fr-FR' + quand +
-      '&key=' + encodeURIComponent(cle), depart, arrivee);
+      '&key=' + encodeURIComponent(cle), points);
+    routes.forEach(r => r.arrets = arrets);
     $('message').textContent = routes.length < 4 ? 'Seulement ' + routes.length + ' trajet(s) distinct(s) trouvé(s).' : '';
-    ligne($('resultats'), 'small', 'De : ' + depart.nom + ' — À : ' + arrivee.nom);
+    const entete = $('entete');
+    ligne(entete, 'h1', 'Fiche de mission ' + ($('mission').value || '').trim());
+    ligne(entete, 'div', jourLong(voulu));
+    ligne(entete, 'div', 'De : ' + depart.nom);
+    arrets.forEach((e, k) => ligne(entete, 'div', 'Étape ' + (k + 1) + ' : ' + e.nom));
+    ligne(entete, 'div', 'À : ' + arrivee.nom);
+    ligne($('resultats'), 'small', jourLong(voulu) + ' · De : ' + depart.nom +
+      arrets.map(e => ' — Par : ' + e.nom).join('') + ' — À : ' + arrivee.nom);
     routes.forEach((r, i) => {
       const bloc = ligne($('resultats'), 'div', '');
       bloc.className = 'trajet';
@@ -325,8 +411,15 @@ $('chercher').onclick = async () => {
       if (i) ligne(bloc, 'small', Math.round((1 - partNouvelle(r, [routes[0]])) * 100) + ' % de route commune avec le principal');
       const mini = ligne(bloc, 'div', '');
       mini.className = 'mini';
-      ligne(bloc, 'div', 'Départ ' + format(debut) + ' · arrivée ' +
-        format(new Date(debut.getTime() + r.summary.travelTimeInSeconds * 1000)));
+      const debut = r.summary.departureTime ? new Date(r.summary.departureTime) : voulu;
+      const fin = new Date(debut.getTime() + r.summary.travelTimeInSeconds * 1000);
+      ligne(bloc, 'div', 'Départ ' + format(debut) + ' · arrivée ' + format(fin));
+      if (mode === 'arriveAt' && debut < new Date()) ligne(bloc, 'b', '⚠️ Il aurait déjà fallu partir.');
+      let cumul = 0;
+      arrets.forEach((e, k) => {
+        cumul += r.legs[k].summary.travelTimeInSeconds;
+        ligne(bloc, 'div', 'Passage étape ' + (k + 1) + ' : ' + format(new Date(debut.getTime() + cumul * 1000)));
+      });
       r.jonctions = embranchements(routes, i, debut);
       if (r.jonctions.length) ligne(bloc, 'b', 'Embranchements');
       r.jonctions.forEach((g, n) => ligne(bloc, 'div', (n + 1) + ') ' + g.heure + ' · km ' + g.km.toFixed(1) +
@@ -337,7 +430,12 @@ $('chercher').onclick = async () => {
       a.href = lienGoogle(r, routes, depart, arrivee);
       a.target = '_blank';
       a.rel = 'noopener noreferrer';
+      const bouton = ligne(bloc, 'button', 'Hôpitaux et commissariats proches');
+      bouton.className = 'gris';
+      const zone = ligne(bloc, 'div', '');
+      bouton.onclick = () => lieuxDeRepli(r, zone, bouton);
     });
+    $('pdf').hidden = false;
     dessiner(routes);
     miniCartes(routes, depart, arrivee);
   } catch (e) {
